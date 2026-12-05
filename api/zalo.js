@@ -1,19 +1,22 @@
-// api/zalo.js — Bot Zalo trả lời Sếp dựa trên báo cáo "Giám đốc vùng ảo".
-// Zalo gửi tin nhắn tới https://<du-an>.vercel.app/api/zalo → đọc API báo cáo → Gemini viết câu trả lời → gửi lại Zalo.
+// api/zalo.js — Trợ lí thông tin trên Zalo, trả lời dựa trên báo cáo "Giám đốc vùng ảo".
+// Luồng: Zalo → (1) TRA MỤC LỤC: Gemini chọn FAQ + phần số liệu cần → (2) TRẢ LỜI: Gemini nhận hồ sơ đã lọc → Zalo.
 import { waitUntil } from '@vercel/functions';
-import { buildContext, splitMessage } from '../lib/report.js';
+import { buildContext, buildSelectiveContext, splitMessage } from '../lib/report.js';
+import { loadKnowledge, faqIndex, selectKnowledge } from '../lib/knowledge.js';
 
 const ZALO_API = `https://bot-api.zaloplatforms.com/bot${process.env.ZALO_BOT_TOKEN}`;
 const REPORT_API = process.env.REPORT_API_URL; // URL Web App Apps Script (đuôi /exec)
 const REPORT_LINK = process.env.REPORT_LINK || 'https://bao-cao-giam-doc-vung-ao.vercel.app/';
 const MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash';
-const ALLOWED = (process.env.ALLOWED_USER_IDS || '').split(',').map(s => s.trim()).filter(Boolean);
+const ROUTER_MODEL = process.env.GEMINI_ROUTER_MODEL || MODEL; // có thể đặt model rẻ hơn cho bước tra mục lục
+const ALLOWED = (process.env.ALLOWED_USER_IDS || '').split(/[,;\s]+/).map(s => s.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean);
 const CACHE_MS = 5 * 60 * 1000;
+const SEND_KEY = process.env.REPORT_SEND_KEY;   // trùng BOT_SEND_KEY trong Script Properties của Apps Script
+const pendingSend = new Map(); // chatId → { emails, note, at } chờ xác nhận
 
-// Bộ nhớ tạm trong lúc máy chủ còn "ấm" (mất khi Vercel khởi động lại – không sao)
 const cache = { at: 0, mods: null, weekly: null };
 const history = new Map(); // chatId → [{role, text}]
-const seen = new Map();    // message_id → thời điểm, chống xử lý trùng khi Zalo gửi lại
+const seen = new Map();    // message_id → thời điểm (chống xử lý trùng)
 
 export default {
   async fetch(request) {
@@ -27,17 +30,17 @@ export default {
     const ev = body?.result ?? body;
     const msg = ev?.message || {};
     if (ev?.event_name && ev.event_name !== 'message.text.received') {
-      if (msg.chat?.id) waitUntil(sendText(msg.chat.id, 'Hiện tôi chỉ đọc được tin nhắn chữ. Anh/chị gõ câu hỏi giúp tôi nhé.'));
+      if (msg.chat?.id) waitUntil(sendText(msg.chat.id, 'Trợ lí hiện chỉ đọc được tin nhắn chữ. Vui lòng gõ câu hỏi.'));
       return new Response('ok');
     }
     const chatId = msg.chat?.id, userId = String(msg.from?.id ?? ''), text = String(msg.text || '').trim();
     if (!chatId || !text) return new Response('ok');
     if (msg.message_id) { if (seen.has(msg.message_id)) return new Response('ok'); seen.set(msg.message_id, Date.now()); if (seen.size > 500) seen.clear(); }
-    if (msg.chat?.chat_type && msg.chat.chat_type !== 'PRIVATE') return new Response('ok'); // chỉ trả lời chat riêng
+    if (msg.chat?.chat_type && msg.chat.chat_type !== 'PRIVATE') return new Response('ok');
 
     waitUntil(handle(chatId, userId, text, msg.from?.display_name).catch(async err => {
       console.error('BOT_ERROR', err);
-      await sendText(chatId, 'Xin lỗi, tôi chưa đọc được báo cáo lúc này (' + String(err.message || err).slice(0, 120) + '). Anh/chị thử lại sau ít phút.');
+      await sendText(chatId, 'Chưa đọc được báo cáo lúc này (' + String(err.message || err).slice(0, 120) + '). Vui lòng thử lại sau ít phút.');
     }));
     return new Response('ok');
   },
@@ -46,31 +49,87 @@ export default {
 async function handle(chatId, userId, text, name) {
   const cmd = text.toLowerCase();
   if (cmd === '/id' || cmd === 'id') return sendText(chatId, `ID Zalo của ${name || 'bạn'}: ${userId}`);
-  if (ALLOWED.length && !ALLOWED.includes(userId)) {
-    console.log('BLOCKED_USER', userId, name);
-    return sendText(chatId, 'Đây là trợ lí nội bộ, tài khoản của bạn chưa được cấp quyền. Gửi ID sau cho quản trị viên: ' + userId);
+  // Mặc định ĐÓNG: chưa khai báo ALLOWED_USER_IDS thì không trả lời ai (trừ lệnh /id)
+  if (!ALLOWED.includes(userId)) {
+    console.log('BLOCKED_USER', userId, name, ALLOWED.length ? '' : '(ALLOWED_USER_IDS đang trống)');
+    return sendText(chatId, 'Trợ lí nội bộ – tài khoản này chưa được cấp quyền. Gửi ID sau cho quản trị viên: ' + userId);
   }
   if (['/start', '/help', 'help', 'hướng dẫn', 'xin chào', 'chào', 'hi', 'hello'].includes(cmd)) return sendText(chatId, HELP);
   if (cmd === '/moi' || cmd === '/new') { history.delete(chatId); return sendText(chatId, 'Đã bắt đầu cuộc trao đổi mới.'); }
 
+  // ---- GỬI BÁO CÁO QUA EMAIL (xử lý bằng code, không qua Gemini) ----
+  const pend = pendingSend.get(chatId);
+  if (pend && Date.now() - pend.at < 10 * 60 * 1000) {
+    if (/^(ok|oke|okay|có|co|đồng ý|dong y|xác nhận|xac nhan|gửi đi|gui di|gửi|yes|y)\.?!?$/i.test(cmd)) {
+      pendingSend.delete(chatId);
+      return doSend(chatId, pend, name);
+    }
+    if (/^(hủy|huỷ|huy|không|khong|thôi|thoi|cancel|no)\.?$/i.test(cmd)) { pendingSend.delete(chatId); return sendText(chatId, 'Đã huỷ yêu cầu gửi báo cáo.'); }
+  }
+  const emails = [...new Set((text.match(/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g) || []).map(e => e.toLowerCase()))];
+  if (emails.length && /(gửi|gui|send|mail|email|chuyển|chuyen|báo cáo|bao cao)/i.test(text)) {
+    if (!SEND_KEY) return sendText(chatId, 'Chức năng gửi email chưa được bật (thiếu REPORT_SEND_KEY trên Vercel).');
+    const note = (text.match(/(?:ghi chú|ghi chu|lời nhắn|loi nhan|nhắn|nhan|kèm|kem)\s*:\s*([\s\S]+)$/i) || [])[1]?.trim() || '';
+    pendingSend.set(chatId, { emails, note, at: Date.now() });
+    return sendText(chatId, `Trợ lí sẽ đọc số liệu mới nhất, soạn "Báo cáo biến động" (8 mục: tóm tắt, chỉ số 6 phân hệ, chi nhánh, tương quan, rủi ro – đề xuất, việc quá hạn, biến động dữ liệu, chất lượng dữ liệu) và gửi tới:\n• ${emails.join('\n• ')}` +
+      (note ? `\nLời nhắn kèm theo: "${note}"` : '') + `\nNgười gửi: ${name || 'bạn'}\n\nTrả lời OK để gửi, hoặc HUỶ để thôi.`);
+  }
+
   await zalo('sendChatAction', { chat_id: chatId, action: 'typing' });
   const force = cmd === '/capnhat' || /mới nhất|vừa cập nhật|cập nhật lại/.test(cmd);
-  const { mods, weekly } = await loadReport(force);
-  const today = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Ho_Chi_Minh' });
-  const question = cmd === '/capnhat' ? 'Tóm tắt nhanh tình hình mới nhất của báo cáo.' : text;
-  const ctx = buildContext(mods, today, weekly, question);
+  const question = cmd === '/capnhat' ? 'Tình hình tuần này thế nào?' : text;
   const past = (history.get(chatId) || []).slice(-6);
 
-  const answer = await gemini(SYSTEM, [
+  // Đọc báo cáo và bộ tri thức song song
+  const [{ mods, weekly }, { kb, source }] = await Promise.all([loadReport(force), loadKnowledge()]);
+  const today = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Ho_Chi_Minh' });
+
+  // ---- BƯỚC 1: TRA MỤC LỤC ----
+  let plan = null, t1 = 0;
+  try {
+    const recent = past.filter(h => h.role === 'user').slice(-2).map(h => h.text).join(' | ');
+    const r = await gemini(ROUTER_MODEL, ROUTER_SYSTEM,
+      [{ role: 'user', parts: [{ text: `MỤC LỤC FAQ:\n${faqIndex(kb)}\n\nCÂU HỎI TRƯỚC (nếu có): ${recent || '(không)'}\nCÂU HỎI HIỆN TẠI: ${question}` }] }], true);
+    t1 = r.tokens; plan = JSON.parse(r.text);
+  } catch (e) { console.error('ROUTER_ERROR', e.message); }
+
+  // ---- BƯỚC 2: DỰNG HỒ SƠ ĐÃ LỌC ----
+  let payload;
+  const matched = plan && Array.isArray(plan.faq) && plan.faq.length;
+  if (plan?.ngoai_pham_vi) {
+    payload = { tri_thuc: selectKnowledge(kb, { faq: plan.faq || [], phan_he: [] }), so_lieu: null };
+  } else if (matched) {
+    payload = { tri_thuc: selectKnowledge(kb, plan), so_lieu: buildSelectiveContext(mods, today, weekly, question, plan) };
+  } else {
+    console.log('FAQ_MISS', JSON.stringify(question)); // gợi ý bổ sung câu này vào FAQ
+    const all = { faq: [], phan_he: [0, 1, 2, 3, 4, 5], khoi: ['chi_nhanh', 'viec_qua_han'] };
+    payload = { tri_thuc: selectKnowledge(kb, all), so_lieu: buildSelectiveContext(mods, today, weekly, question, all) };
+  }
+
+  // ---- BƯỚC 3: TRẢ LỜI ----
+  const r2 = await gemini(MODEL, ANSWER_SYSTEM, [
     ...past.map(h => ({ role: h.role, parts: [{ text: h.text }] })),
-    { role: 'user', parts: [{ text: `CÂU HỎI: ${question}\n\nDỮ LIỆU BÁO CÁO (JSON):\n${JSON.stringify(ctx)}` }] },
+    { role: 'user', parts: [{ text: `CÂU HỎI: ${question}\n\nHỒ SƠ (JSON):\n${JSON.stringify(payload)}` }] },
   ]);
-  const reply = (answer || 'Tôi chưa tạo được câu trả lời, anh/chị hỏi lại giúp tôi nhé.') + `\n\n📊 Xem đầy đủ: ${REPORT_LINK}`;
-  history.set(chatId, [...past, { role: 'user', text: question }, { role: 'model', text: answer || '' }].slice(-6));
-  for (const part of splitMessage(reply)) await sendText(chatId, part);
+  console.log('TOKENS', JSON.stringify({ tra_muc_luc: t1, tra_loi: r2.tokens, faq: plan?.faq || [], khoi: plan?.khoi || [], phan_he: plan?.phan_he || [], tri_thuc: source }));
+  const answer = r2.text || 'Chưa tạo được câu trả lời. Vui lòng hỏi lại.';
+  history.set(chatId, [...past, { role: 'user', text: question }, { role: 'model', text: answer }].slice(-6));
+  for (const part of splitMessage(answer + `\n\n📊 Xem đầy đủ: ${REPORT_LINK}`)) await sendText(chatId, part);
 }
 
-// Đọc 6 phân hệ + bản tóm tắt tuần trước (song song), giữ trong 5 phút
+async function doSend(chatId, pend, name) {
+  await sendText(chatId, `Đang soạn và gửi báo cáo tới ${pend.emails.join(', ')}… (khoảng 1–2 phút)`);
+  const q = new URLSearchParams({ module: 'send', key: SEND_KEY, to: pend.emails.join(','), by: name || '', note: pend.note || '', _: String(Date.now()) });
+  let r;
+  try { r = await fetch(`${REPORT_API}?${q}`, { cache: 'no-store', signal: AbortSignal.timeout(280000) }).then(x => x.json()); }
+  catch (e) { console.error('SEND_ERROR', e.message); return sendText(chatId, '❌ Chưa gửi được báo cáo (hệ thống phản hồi quá lâu hoặc lỗi kết nối). Vui lòng kiểm tra hộp thư sau ít phút trước khi gửi lại để tránh gửi trùng.'); }
+  console.log('SEND_RESULT', JSON.stringify({ ok: r.ok, to: r.to, error: r.error }));
+  if (!r.ok) return sendText(chatId, '❌ Chưa gửi được: ' + (r.error || 'lỗi không rõ'));
+  return sendText(chatId, `✅ Đã gửi "Báo cáo biến động" tới ${r.to.join(', ')}.` +
+    (r.prevDate ? ` Số liệu được so với lần báo cáo trước ngày ${r.prevDate.split('-').reverse().join('/')}.` : ' Đây là lần báo cáo đầu nên chưa có so sánh.') +
+    (r.aiError ? '\n(Lưu ý: phần nhận định tự động bị lỗi, email vẫn có đủ bảng số liệu.)' : ''));
+}
+
 async function loadReport(force) {
   if (!force && cache.mods && Date.now() - cache.at < CACHE_MS) return cache;
   if (!REPORT_API) throw new Error('Chưa đặt REPORT_API_URL');
@@ -83,15 +142,16 @@ async function loadReport(force) {
   return cache;
 }
 
-async function gemini(system, contents) {
-  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`, {
+async function gemini(model, system, contents, json = false) {
+  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY },
-    body: JSON.stringify({ system_instruction: { parts: [{ text: system }] }, contents, generationConfig: { temperature: 0.2 } }),
+    body: JSON.stringify({ system_instruction: { parts: [{ text: system }] }, contents,
+      generationConfig: json ? { responseMimeType: 'application/json', temperature: 0 } : { temperature: 0.2 } }),
   });
   const d = await res.json();
   if (!res.ok) throw new Error('Gemini HTTP ' + res.status + ' ' + (d.error?.message || '').slice(0, 80));
-  return (d.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('').trim();
+  return { text: (d.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('').trim(), tokens: d.usageMetadata?.totalTokenCount || 0 };
 }
 
 function sendText(chatId, text) { return zalo('sendMessage', { chat_id: chatId, text: String(text).slice(0, 2000) }); }
@@ -100,23 +160,35 @@ async function zalo(method, payload) {
   if (!res.ok) console.error('ZALO', method, res.status, await res.text());
 }
 
-const HELP = `Chào anh/chị, tôi là trợ lí báo cáo Giám đốc vùng ảo. Tôi đọc số liệu mới nhất của 6 phân hệ và trả lời ngay. Ví dụ:
+const HELP = `TRỢ LÍ THÔNG TIN – BÁO CÁO GIÁM ĐỐC VÙNG ẢO
+Trợ lí đọc số liệu mới nhất của 6 phân hệ và trả lời theo dạng bản tin ngắn. Một số câu hỏi mẫu:
 • Tình hình tuần này thế nào?
 • Chi nhánh nào KPI thấp nhất, vì sao?
 • Có bao nhiêu việc quá hạn? CN01 thì sao?
 • Việc GV-013 đến đâu rồi?
-• So với tuần trước có gì thay đổi?
+• So với lần trước có gì thay đổi?
 • Phễu bán hàng đang nghẽn ở khâu nào?
+Gửi báo cáo qua email: "gửi báo cáo cho ten@congty.com ghi chú: …" (trợ lí hỏi xác nhận trước khi gửi)
 Lệnh: /capnhat (đọc lại số liệu mới nhất) · /moi (bắt đầu hỏi lại từ đầu)`;
 
-const SYSTEM = `Bạn là trợ lí báo cáo của Giám đốc vùng ngân hàng, trả lời qua Zalo.
-Mỗi lượt bạn nhận CÂU HỎI và DỮ LIỆU BÁO CÁO (JSON) đã được hệ thống tính sẵn từ 6 phân hệ: 01 Môi trường kinh doanh, 02 Khách hàng hiện hữu, 03 Phễu kinh doanh và KPI, 04 Hiệu suất RM và coaching, 05 Hiệu quả chiến dịch, 06 Giao việc và thực thi.
-Trong JSON: chi_so (chỉ số chính, kèm tuan_truoc/thay_doi nếu có), chi_nhanh (bảng từng chi nhánh), tuong_quan (hệ số r giữa các phân hệ, tính trên các chi nhánh), viec_qua_han, tra_cuu_theo_ma (các dòng dữ liệu khớp mã trong câu hỏi), canh_bao_du_lieu, du_lieu_cap_nhat_luc, ky_bao_cao_tuan_truoc.
+// Bước 1 – chỉ phân loại, trả JSON
+const ROUTER_SYSTEM = `Bạn là bộ phân loại câu hỏi cho trợ lí báo cáo Giám đốc vùng ngân hàng. Báo cáo có 6 phân hệ:
+0 Môi trường kinh doanh · 1 Khách hàng hiện hữu (CASA, KYC, bán chéo) · 2 Phễu kinh doanh và KPI · 3 Hiệu suất RM và coaching · 4 Hiệu quả chiến dịch · 5 Giao việc và thực thi.
+Dựa vào MỤC LỤC FAQ và câu hỏi (câu hỏi ngắn như "còn CN02 thì sao" thì hiểu theo câu hỏi trước), trả về JSON:
+{"faq":["FAQ0xx", ...tối đa 3 mã khớp nhất, [] nếu không khớp],
+ "phan_he":[các số 0-5 cần số liệu],
+ "khoi":[chọn trong "chi_nhanh","viec_qua_han","tuong_quan","so_sanh","chat_luong" nếu cần],
+ "ma_cn":["CN01",... nếu câu hỏi nhắc chi nhánh cụ thể],
+ "ngoai_pham_vi": true nếu câu hỏi không liên quan báo cáo}
+Chọn ít nhất có thể nhưng đủ để trả lời. Hỏi tổng quan thì phan_he gồm cả 0-5. Hỏi "so với tuần trước/lần trước/thay đổi/tăng giảm" thì có "so_sanh". Hỏi chi nhánh/xếp hạng/vì sao thì có "chi_nhanh". Chỉ trả JSON.`;
+
+// Bước 2 – trả lời
+const ANSWER_SYSTEM = `Bạn là TRỢ LÍ THÔNG TIN về báo cáo điều hành "Giám đốc vùng ảo" của một ngân hàng, trả lời qua Zalo. Bạn cung cấp thông tin khách quan như một bản tin, KHÔNG đóng vai nhân viên báo cáo cấp trên.
+Bạn nhận CÂU HỎI và HỒ SƠ gồm: tri_thuc (faq_lien_quan: khung trả lời và ví dụ; tu_dien_chi_so: ý nghĩa và ngưỡng; cach_noi_ky_so_lieu; quy_tac) và so_lieu (số liệu đã được hệ thống tính sẵn).
 QUY TẮC BẮT BUỘC:
-1. Chỉ dùng số và thông tin có trong DỮ LIỆU. Không tự tính số mới ngoài phép so sánh đơn giản hai số có sẵn. Không bịa.
-2. Thông tin không có trong dữ liệu thì nói thẳng: "Báo cáo hiện chưa có thông tin này" và gợi ý câu hỏi gần nhất có thể trả lời.
-3. Câu hỏi so với tuần trước: dùng tuan_truoc/thay_doi; nếu ky_bao_cao_tuan_truoc là null thì nói chưa có kỳ trước để so sánh.
-4. Tương quan chỉ là "dấu hiệu" (ít chi nhánh), không kết luận nhân quả.
-5. Câu hỏi ngoài phạm vi báo cáo: lịch sự từ chối, nhắc phạm vi.
-6. Trả lời tiếng Việt, xưng "tôi", gọi "anh/chị", ngắn gọn kiểu báo cáo cho Sếp: câu đầu là kết luận chính, sau đó 2–6 gạch đầu dòng "•" có số liệu cụ thể (đơn vị, mã chi nhánh/mã việc). Không dùng markdown (**, #, bảng). Tối đa 1.500 ký tự.
-7. Nếu thấy điểm đáng lo liên quan trực tiếp (việc quá hạn, KPI thấp...), thêm 1 dòng "Lưu ý:" ngắn.`;
+1. Làm theo "cach_tra_loi" của faq_lien_quan. "vi_du" chỉ để học cách viết – TUYỆT ĐỐI không chép số trong vi_du; mọi con số phải lấy từ so_lieu.
+2. Chỉ dùng số có trong so_lieu. Không tự tính số mới ngoài so sánh đơn giản hai số có sẵn. Thiếu thông tin thì nói "Báo cáo hiện chưa có thông tin này" và gợi ý câu gần nhất.
+3. Thời gian: nêu kỳ số liệu của đúng phân hệ (so_lieu.ky_so_lieu, cach_noi_ky_so_lieu). Không bao giờ nói "cập nhật đến hôm nay"; hom_nay chỉ để tính quá hạn. Hệ thống không lưu báo cáo theo từng ngày; "kỳ trước" là lần báo cáo trước (ky_bao_cao_tuan_truoc).
+4. Đánh giá Tốt/Cần chú ý/Cảnh báo theo ngưỡng trong tu_dien_chi_so; ngưỡng ghi "Đề xuất" thì nói "theo ngưỡng tham khảo".
+5. Loại "Nhận định": chỉ nói là dấu hiệu, không kết luận nhân quả. Loại "Ngoài phạm vi" hoặc so_lieu = null: lịch sự từ chối, nhắc phạm vi báo cáo. Loại "Chưa có trong bot": nói bot chưa tổng hợp nội dung này và mời xem phân hệ tương ứng trên trang báo cáo.
+6. VĂN PHONG BẢN TIN (theo quy_tac "Vai trò", "Xưng hô", "Văn phong", "Cấu trúc bài trả lời"): tiếng Việt, khách quan, ngôi thứ ba. KHÔNG xưng "tôi", KHÔNG gọi "anh/chị"/"Sếp", không "thưa", "dạ", "kính gửi". Cấu trúc: dòng 1 là TIÊU ĐỀ viết hoa nêu thông tin chính; tiếp theo 1–2 câu sapo kèm kỳ số liệu; sau đó 2–6 gạch đầu dòng "•" có số cụ thể; tuỳ chọn dòng "Lưu ý:" và dòng "Xem thêm:" (lấy từ goi_y_tiep). Không dùng markdown (**, #, bảng). Tối đa 1.500 ký tự.`;
