@@ -7,8 +7,13 @@ import { loadKnowledge, faqIndex, selectKnowledge } from '../lib/knowledge.js';
 const ZALO_API = `https://bot-api.zaloplatforms.com/bot${process.env.ZALO_BOT_TOKEN}`;
 const REPORT_API = process.env.REPORT_API_URL; // URL Web App Apps Script (đuôi /exec)
 const REPORT_LINK = process.env.REPORT_LINK || 'https://bao-cao-giam-doc-vung-ao.vercel.app/';
-const MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash';
-const ROUTER_MODEL = process.env.GEMINI_ROUTER_MODEL || MODEL; // có thể đặt model rẻ hơn cho bước tra mục lục
+// Model nhẹ (Flash-Lite) để có nhiều lượt miễn phí hơn. Hạn mức Gemini tính theo TỪNG MODEL trong một project,
+// nên khi model đầu hết lượt (429) bot tự chuyển sang model kế tiếp trong danh sách.
+const MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+const ROUTER_MODEL = process.env.GEMINI_ROUTER_MODEL || MODEL;
+const FALLBACK_MODELS = (process.env.GEMINI_FALLBACK_MODELS || 'gemini-3.1-flash-lite,gemini-3.5-flash').split(',').map(s => s.trim()).filter(Boolean);
+const ALLOWED_GROUPS = (process.env.ALLOWED_GROUP_IDS || '').split(/[,;\s]+/).map(s => s.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean);
+const BOT_NAME = (process.env.BOT_NAME || '').trim(); // tên hiển thị của bot, để bỏ phần @tên khỏi câu hỏi trong nhóm
 const ALLOWED = (process.env.ALLOWED_USER_IDS || '').split(/[,;\s]+/).map(s => s.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean);
 const CACHE_MS = 5 * 60 * 1000;
 const SEND_KEY = process.env.REPORT_SEND_KEY;   // trùng BOT_SEND_KEY trong Script Properties của Apps Script
@@ -16,6 +21,7 @@ const pendingSend = new Map(); // chatId → { token, emails, at } bản xem tr�
 
 const cache = { at: 0, mods: null, weekly: null };
 const history = new Map(); // chatId → [{role, text}]
+const exhausted = new Map(); // model → thời điểm được thử lại (đã hết lượt / không tồn tại)
 const seen = new Map();    // message_id → thời điểm (chống xử lý trùng)
 
 export default {
@@ -36,23 +42,31 @@ export default {
     const chatId = msg.chat?.id, userId = String(msg.from?.id ?? ''), text = String(msg.text || '').trim();
     if (!chatId || !text) return new Response('ok');
     if (msg.message_id) { if (seen.has(msg.message_id)) return new Response('ok'); seen.set(msg.message_id, Date.now()); if (seen.size > 500) seen.clear(); }
-    if (msg.chat?.chat_type && msg.chat.chat_type !== 'PRIVATE') return new Response('ok');
+    const type = String(msg.chat?.chat_type || 'PRIVATE').toUpperCase();
+    if (type !== 'PRIVATE' && type !== 'GROUP') return new Response('ok');
+    const isGroup = type === 'GROUP';
 
-    waitUntil(handle(chatId, userId, text, msg.from?.display_name).catch(async err => {
+    waitUntil(handle(chatId, userId, isGroup ? stripMention(text) : text, msg.from?.display_name, isGroup).catch(async err => {
       console.error('BOT_ERROR', err);
-      await sendText(chatId, 'Chưa đọc được báo cáo lúc này (' + String(err.message || err).slice(0, 120) + '). Vui lòng thử lại sau ít phút.');
+      const m = String(err.message || err);
+      if (/HTTP 429/.test(m)) return sendText(chatId, 'Trợ lí đã dùng hết lượt hỏi AI miễn phí của hôm nay. Lượt mới mở lại khoảng 15h chiều (giờ Việt Nam). Trong lúc chờ, xem báo cáo đầy đủ tại: ' + REPORT_LINK);
+      await sendText(chatId, 'Chưa đọc được báo cáo lúc này (' + m.slice(0, 120) + '). Vui lòng thử lại sau ít phút.');
     }));
     return new Response('ok');
   },
 };
 
-async function handle(chatId, userId, text, name) {
+async function handle(chatId, userId, text, name, isGroup = false) {
   const cmd = text.toLowerCase();
-  if (cmd === '/id' || cmd === 'id') return sendText(chatId, `ID Zalo của ${name || 'bạn'}: ${userId}`);
-  // Mặc định ĐÓNG: chưa khai báo ALLOWED_USER_IDS thì không trả lời ai (trừ lệnh /id)
-  if (!ALLOWED.includes(userId)) {
-    console.log('BLOCKED_USER', userId, name, ALLOWED.length ? '' : '(ALLOWED_USER_IDS đang trống)');
-    return sendText(chatId, 'Trợ lí nội bộ – tài khoản này chưa được cấp quyền. Gửi ID sau cho quản trị viên: ' + userId);
+  if (cmd === '/id' || cmd === 'id')
+    return sendText(chatId, isGroup ? `ID nhóm: ${chatId}\nID Zalo của ${name || 'bạn'}: ${userId}` : `ID Zalo của ${name || 'bạn'}: ${userId}`);
+  // Mặc định ĐÓNG: nhóm phải có trong ALLOWED_GROUP_IDS (mọi thành viên nhóm đó được hỏi);
+  // chat riêng phải có ID người dùng trong ALLOWED_USER_IDS.
+  if (isGroup ? !ALLOWED_GROUPS.includes(String(chatId)) : !ALLOWED.includes(userId)) {
+    console.log(isGroup ? 'BLOCKED_GROUP' : 'BLOCKED_USER', isGroup ? chatId : userId, name);
+    return sendText(chatId, isGroup
+      ? 'Trợ lí nội bộ – nhóm này chưa được cấp quyền. Gửi ID nhóm sau cho quản trị viên: ' + chatId
+      : 'Trợ lí nội bộ – tài khoản này chưa được cấp quyền. Gửi ID sau cho quản trị viên: ' + userId);
   }
   if (['/start', '/help', 'help', 'hướng dẫn', 'xin chào', 'chào', 'hi', 'hello'].includes(cmd)) return sendText(chatId, HELP);
   if (cmd === '/moi' || cmd === '/new') { history.delete(chatId); return sendText(chatId, 'Đã bắt đầu cuộc trao đổi mới.'); }
@@ -69,6 +83,9 @@ async function handle(chatId, userId, text, name) {
   if (/^(ok|oke|okay|xác nhận|xac nhan|gửi đi|gui di|hủy|huỷ|huy|cancel)\.?!?$/i.test(cmd))
     return sendText(chatId, 'Hiện không có email nào đang chờ xác nhận (bản xem trước chỉ giữ 10 phút). Gõ /guimail để gửi báo cáo.');
   // Form gửi báo cáo: có dòng "Email:" → đọc form; nhắc tới gửi mail mà không theo form → gửi form mẫu
+  // Trong nhóm: không gửi email (tránh lộ địa chỉ, lời nhắn trước cả nhóm)
+  if (isGroup && (/^\/?(guimail|gửi mail|gui mail|form)$/i.test(cmd) || /^(ok|oke|okay|xác nhận|hủy|huỷ|huy)\.?!?$/i.test(cmd) || /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/.test(text) || /(gửi|gui|chuyển|chuyen)\s+(báo cáo|bao cao|mail|email)/i.test(text)))
+    return sendText(chatId, 'Gửi báo cáo qua email chỉ dùng trong chat riêng với trợ lí. Vui lòng nhắn riêng cho bot và gõ /guimail.');
   if (/^\/?(guimail|gửi mail|gui mail|form gửi mail|form)$/i.test(cmd)) return sendForm(chatId);
   const form = parseMailForm(text);
   if (form) {
@@ -121,7 +138,7 @@ async function handle(chatId, userId, text, name) {
     ...past.map(h => ({ role: h.role, parts: [{ text: h.text }] })),
     { role: 'user', parts: [{ text: `CÂU HỎI: ${question}\n\nHỒ SƠ (JSON):\n${JSON.stringify(payload)}` }] },
   ]);
-  console.log('TOKENS', JSON.stringify({ tra_muc_luc: t1, tra_loi: r2.tokens, faq: plan?.faq || [], khoi: plan?.khoi || [], phan_he: plan?.phan_he || [], tri_thuc: source }));
+  console.log('TOKENS', JSON.stringify({ model: r2.model, tra_muc_luc: t1, tra_loi: r2.tokens, faq: plan?.faq || [], khoi: plan?.khoi || [], phan_he: plan?.phan_he || [], tri_thuc: source }));
   const answer = r2.text || 'Chưa tạo được câu trả lời. Vui lòng hỏi lại.';
   history.set(chatId, [...past, { role: 'user', text: question }, { role: 'model', text: answer }].slice(-6));
   for (const part of splitMessage(answer + `\n\n📊 Xem đầy đủ: ${REPORT_LINK}`)) await sendText(chatId, part);
@@ -175,6 +192,24 @@ async function loadReport(force) {
 }
 
 async function gemini(model, system, contents, json = false) {
+  const all = [model, ...FALLBACK_MODELS.filter(m => m !== model)];
+  const chain = all.filter(m => !(exhausted.get(m) > Date.now()));
+  if (!chain.length) throw new Error('Gemini HTTP 429 tất cả model đã hết lượt');
+  let last;
+  for (const m of chain) {
+    try { return await geminiOnce(m, system, contents, json); }
+    catch (e) {
+      last = e;
+      if (/HTTP (429|404)/.test(e.message)) exhausted.set(m, Date.now() + 60 * 60 * 1000); // bỏ qua model này 1 giờ
+      // 429 = model này hết lượt; 404 = tên model không có trong project → thử model kế tiếp
+      if (!/HTTP (429|404)/.test(e.message)) throw e;
+      console.log('GEMINI_FALLBACK', m, e.message.slice(0, 60));
+    }
+  }
+  throw last;
+}
+
+async function geminiOnce(model, system, contents, json) {
   const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY },
@@ -183,7 +218,17 @@ async function gemini(model, system, contents, json = false) {
   });
   const d = await res.json();
   if (!res.ok) throw new Error('Gemini HTTP ' + res.status + ' ' + (d.error?.message || '').slice(0, 80));
-  return { text: (d.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('').trim(), tokens: d.usageMetadata?.totalTokenCount || 0 };
+  return { text: (d.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('').trim(), tokens: d.usageMetadata?.totalTokenCount || 0, model };
+}
+
+// Bỏ phần "@Tên bot" mà Zalo chèn vào tin nhắn nhóm
+function stripMention(t) {
+  let s = String(t);
+  if (BOT_NAME) s = s.split('@' + BOT_NAME).join(' ').split(BOT_NAME).join(' ');
+  else s = s.replace(/^\s*@\S+(\s+\S+){0,3}?\s*[:,]\s*/, '').replace(/^\s*@Bot\S*\s*/i, '');
+  const k = s.search(/(^|\s)\/[a-z]/i);            // có lệnh /… ở bất kỳ đâu → lấy từ lệnh đó
+  if (k >= 0) s = s.slice(k);
+  return s.replace(/\s+/g, ' ').trim() || '/help';
 }
 
 function sendText(chatId, text) { return zalo('sendMessage', { chat_id: chatId, text: String(text).slice(0, 2000) }); }
@@ -277,7 +322,7 @@ Trợ lí đọc số liệu mới nhất của 6 phân hệ và trả lời the
 • Phễu bán hàng đang nghẽn ở khâu nào?
 Gửi báo cáo qua email: gõ /guimail để nhận form chuẩn (trợ lí hỏi xác nhận trước khi gửi).
 Trợ lí không soạn, viết, dịch văn bản và không trả lời nội dung ngoài báo cáo.
-Lệnh: /capnhat (đọc lại số liệu mới nhất) · /moi (bắt đầu hỏi lại từ đầu)`;
+Lệnh: /capnhat (đọc lại số liệu mới nhất) · /moi (bắt đầu hỏi lại từ đầu)\nTrong nhóm: gọi @tên bot kèm câu hỏi, hoặc trả lời vào tin của bot.`;
 
 // Bước 1 – chỉ phân loại, trả JSON
 const ROUTER_SYSTEM = `Bạn là bộ phân loại câu hỏi cho trợ lí báo cáo Giám đốc vùng ngân hàng. Báo cáo có 6 phân hệ:
