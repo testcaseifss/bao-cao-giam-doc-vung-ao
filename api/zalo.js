@@ -12,7 +12,7 @@ const ROUTER_MODEL = process.env.GEMINI_ROUTER_MODEL || MODEL; // có thể đ�
 const ALLOWED = (process.env.ALLOWED_USER_IDS || '').split(/[,;\s]+/).map(s => s.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean);
 const CACHE_MS = 5 * 60 * 1000;
 const SEND_KEY = process.env.REPORT_SEND_KEY;   // trùng BOT_SEND_KEY trong Script Properties của Apps Script
-const pendingSend = new Map(); // chatId → { emails, note, at } chờ xác nhận
+const pendingSend = new Map(); // chatId → { token, emails, at } bản xem trước chờ xác nhận
 
 const cache = { at: 0, mods: null, weekly: null };
 const history = new Map(); // chatId → [{role, text}]
@@ -62,23 +62,19 @@ async function handle(chatId, userId, text, name) {
   if (pend && Date.now() - pend.at < 10 * 60 * 1000) {
     if (/^(ok|oke|okay|có|co|đồng ý|dong y|xác nhận|xac nhan|gửi đi|gui di|gửi|yes|y)\.?!?$/i.test(cmd)) {
       pendingSend.delete(chatId);
-      return doSend(chatId, pend, name);
+      return doSend(chatId, pend);
     }
     if (/^(hủy|huỷ|huy|không|khong|thôi|thoi|cancel|no)\.?$/i.test(cmd)) { pendingSend.delete(chatId); return sendText(chatId, 'Đã huỷ yêu cầu gửi báo cáo.'); }
   }
+  if (/^(ok|oke|okay|xác nhận|xac nhan|gửi đi|gui di|hủy|huỷ|huy|cancel)\.?!?$/i.test(cmd))
+    return sendText(chatId, 'Hiện không có email nào đang chờ xác nhận (bản xem trước chỉ giữ 10 phút). Gõ /guimail để gửi báo cáo.');
   // Form gửi báo cáo: có dòng "Email:" → đọc form; nhắc tới gửi mail mà không theo form → gửi form mẫu
   if (/^\/?(guimail|gửi mail|gui mail|form gửi mail|form)$/i.test(cmd)) return sendForm(chatId);
   const form = parseMailForm(text);
   if (form) {
     if (!SEND_KEY) return sendText(chatId, 'Chức năng gửi email chưa được bật (thiếu REPORT_SEND_KEY trên Vercel).');
     if (form.error) return sendForm(chatId, '⚠️ ' + form.error + '\n\n');
-    pendingSend.set(chatId, { ...form, at: Date.now() });
-    return sendText(chatId, 'XÁC NHẬN GỬI "BÁO CÁO BIẾN ĐỘNG"\n' +
-      `• Email: ${form.emails.join(', ')}\n` +
-      `• Tên người nhận: ${form.ten || '(trống)'}\n• Chức danh: ${form.cd || '(trống)'}\n• Xưng hô: ${form.xh || '(trống)'}\n` +
-      `• Lời nhắn:\n${form.note || '(trống)'}\n• Người gửi: ${name || '(không rõ)'}\n\n` +
-      'Lưu ý: tên, chức danh, xưng hô và lời nhắn được chuyển NGUYÊN VĂN vào email, không qua AI chỉnh sửa. Vui lòng kiểm tra chính tả, dấu và cách xưng hô trước khi gửi.\n\n' +
-      'Trả lời OK để gửi, HUỶ để thôi, hoặc gửi lại form đã sửa.');
+    return makePreview(chatId, form, name);
   }
   if (/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/.test(text) || /(gửi|gui|chuyển|chuyen)\s+(báo cáo|bao cao|mail|email)/i.test(text))
     return sendForm(chatId, 'Để gửi báo cáo qua email, vui lòng dùng form chuẩn.\n');
@@ -131,17 +127,39 @@ async function handle(chatId, userId, text, name) {
   for (const part of splitMessage(answer + `\n\n📊 Xem đầy đủ: ${REPORT_LINK}`)) await sendText(chatId, part);
 }
 
-async function doSend(chatId, pend, name) {
-  await sendText(chatId, `Đang soạn và gửi báo cáo tới ${pend.emails.join(', ')}… (khoảng 1–2 phút)`);
-  const q = new URLSearchParams({ module: 'send', key: SEND_KEY, to: pend.emails.join(','), by: name || '', ten: pend.ten || '', cd: pend.cd || '', xh: pend.xh || '', note: pend.note || '', _: String(Date.now()) });
+async function callSend(params, ms) {
+  const q = new URLSearchParams({ module: 'send', key: SEND_KEY, ...params, _: String(Date.now()) });
+  return fetch(`${REPORT_API}?${q}`, { cache: 'no-store', signal: AbortSignal.timeout(ms) }).then(x => x.json());
+}
+
+// Bước 1: Apps Script soạn sẵn email (có nhận định AI) và lưu bản nháp → bot cho xem đúng nội dung sẽ gửi
+async function makePreview(chatId, form, name) {
+  await sendText(chatId, 'Đang soạn bản xem trước của email… (khoảng 1 phút)');
   let r;
-  try { r = await fetch(`${REPORT_API}?${q}`, { cache: 'no-store', signal: AbortSignal.timeout(280000) }).then(x => x.json()); }
-  catch (e) { console.error('SEND_ERROR', e.message); return sendText(chatId, '❌ Chưa gửi được báo cáo (hệ thống phản hồi quá lâu hoặc lỗi kết nối). Vui lòng kiểm tra hộp thư sau ít phút trước khi gửi lại để tránh gửi trùng.'); }
+  try { r = await callSend({ step: 'preview', to: form.emails.join(','), by: name || '', ten: form.ten, cd: form.cd, xh: form.xh, note: form.note }, 280000); }
+  catch (e) { console.error('PREVIEW_ERROR', e.message); return sendText(chatId, '❌ Chưa soạn được bản xem trước (hệ thống phản hồi quá lâu hoặc lỗi kết nối). Vui lòng thử lại sau ít phút.'); }
+  if (!r.ok) return sendText(chatId, '❌ Chưa soạn được: ' + (r.error || 'lỗi không rõ'));
+  pendingSend.set(chatId, { token: r.token, emails: r.to, at: Date.now() });
+  const toLine = [[form.xh, form.ten].filter(Boolean).join(' '), form.cd].filter(Boolean).join(' – ');
+  const msg = 'XEM TRƯỚC EMAIL SẼ GỬI\n' +
+    `Tiêu đề: ${r.subject}\nNgười gửi hiển thị: ${r.sender}\nGửi tới: ${r.to.join(', ')}\n` +
+    (r.prevDate ? `Số liệu so với lần báo cáo trước ngày ${r.prevDate.split('-').reverse().join('/')}.\n` : 'Lần báo cáo đầu, chưa có so sánh với kỳ trước.\n') +
+    '\n1. TÓM TẮT ĐIỀU HÀNH (nguyên văn trong email)\n' +
+    (r.tom_tat?.length ? r.tom_tat.map(x => '• ' + x).join('\n') : `• (Bản này chưa có phần nhận định – ${aiReason(r.aiError)})`) +
+    '\n\nCÁC MỤC TIẾP THEO\n' + (r.muc || []).slice(1).map((m, i) => `${i + 2}. ${m}`).join('\n') +
+    `\n\nKHUNG CUỐI EMAIL (nguyên văn)\n` + (toLine ? `Gửi: ${toLine}\n` : '') + (form.note ? form.note + '\n' : '') + `Người gửi: ${name || '(không rõ)'}`;
+  for (const part of splitMessage(msg)) await sendText(chatId, part);
+  return sendText(chatId, 'Tên, chức danh, xưng hô và lời nhắn được chuyển NGUYÊN VĂN, không qua AI chỉnh sửa – vui lòng kiểm tra chính tả trước khi gửi.\nTrả lời OK để gửi đúng bản này, HUỶ để thôi, hoặc gửi lại form đã sửa. (Bản xem trước có hiệu lực 10 phút.)');
+}
+
+// Bước 2: gửi đúng bản nháp đã xem trước
+async function doSend(chatId, pend) {
+  let r;
+  try { r = await callSend({ step: 'send', token: pend.token }, 120000); }
+  catch (e) { console.error('SEND_ERROR', e.message); return sendText(chatId, '❌ Chưa xác nhận được việc gửi (lỗi kết nối). Vui lòng kiểm tra hộp thư trước khi gửi lại để tránh gửi trùng.'); }
   console.log('SEND_RESULT', JSON.stringify({ ok: r.ok, to: r.to, error: r.error }));
   if (!r.ok) return sendText(chatId, '❌ Chưa gửi được: ' + (r.error || 'lỗi không rõ'));
-  return sendText(chatId, `✅ Đã gửi "Báo cáo biến động" tới ${r.to.join(', ')}.` +
-    (r.prevDate ? ` Số liệu được so với lần báo cáo trước ngày ${r.prevDate.split('-').reverse().join('/')}.` : ' Đây là lần báo cáo đầu nên chưa có so sánh.') +
-    (r.aiError ? '\n(Lưu ý: phần nhận định tự động chưa tạo được – ' + aiReason(r.aiError) + ' Email vẫn có đủ bảng số liệu.)' : ''));
+  return sendText(chatId, `✅ Đã gửi "Báo cáo biến động" tới ${r.to.join(', ')} – đúng bản vừa xem trước.`);
 }
 
 async function loadReport(force) {
