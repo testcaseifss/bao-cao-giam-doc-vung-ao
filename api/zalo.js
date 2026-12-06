@@ -46,24 +46,32 @@ export default {
     if (type !== 'PRIVATE' && type !== 'GROUP') return new Response('ok');
     const isGroup = type === 'GROUP';
 
-    waitUntil(handle(chatId, userId, isGroup ? stripMention(text) : text, msg.from?.display_name, isGroup).catch(async err => {
+    const q = isGroup ? stripMention(text) : text;
+    const ctx = { ts: new Date().toISOString(), t0: Date.now(), name: msg.from?.display_name || '', userId,
+      channel: isGroup ? 'Nhóm' : 'Chat riêng', groupId: isGroup ? chatId : '', question: q };
+    waitUntil(handle(chatId, userId, q, msg.from?.display_name, isGroup, ctx).catch(async err => {
       console.error('BOT_ERROR', err);
       const m = String(err.message || err);
+      ctx.result = /HTTP 429/.test(m) ? 'Hết lượt AI' : 'Lỗi';
+      ctx.answer = m.slice(0, 200);
       if (/HTTP 429/.test(m)) return sendText(chatId, 'Trợ lí đã dùng hết lượt hỏi AI miễn phí của hôm nay. Lượt mới mở lại khoảng 15h chiều (giờ Việt Nam). Trong lúc chờ, xem báo cáo đầy đủ tại: ' + REPORT_LINK);
       await sendText(chatId, 'Chưa đọc được báo cáo lúc này (' + m.slice(0, 120) + '). Vui lòng thử lại sau ít phút.');
-    }));
+    }).finally(() => writeLog(ctx)));
     return new Response('ok');
   },
 };
 
-async function handle(chatId, userId, text, name, isGroup = false) {
+async function handle(chatId, userId, text, name, isGroup = false, ctx = {}) {
   const cmd = text.toLowerCase();
   if (cmd === '/id' || cmd === 'id')
     return sendText(chatId, isGroup ? `ID nhóm: ${chatId}\nID Zalo của ${name || 'bạn'}: ${userId}` : `ID Zalo của ${name || 'bạn'}: ${userId}`);
   // Mặc định ĐÓNG: nhóm phải có trong ALLOWED_GROUP_IDS (mọi thành viên nhóm đó được hỏi);
   // chat riêng phải có ID người dùng trong ALLOWED_USER_IDS.
-  if (isGroup ? !ALLOWED_GROUPS.includes(String(chatId)) : !ALLOWED.includes(userId)) {
-    console.log(isGroup ? 'BLOCKED_GROUP' : 'BLOCKED_USER', isGroup ? chatId : userId, name);
+  const gid = String(chatId).trim().toLowerCase();
+  const groupOk = [...ALLOWED_GROUPS, ...ALLOWED].some(x => x.toLowerCase() === gid); // ID nhóm ở ALLOWED_GROUP_IDS hoặc ALLOWED_USER_IDS đều được
+  if (isGroup ? !groupOk : !ALLOWED.includes(userId)) {
+    console.log(isGroup ? 'BLOCKED_GROUP' : 'BLOCKED_USER', isGroup ? chatId : userId, name,
+      isGroup ? `| ALLOWED_GROUP_IDS đọc được ${ALLOWED_GROUPS.length} ID: ${ALLOWED_GROUPS.map(x => x.slice(0, 8) + '…').join(', ') || '(trống – biến chưa có trong bản deploy này)'}` : '');
     return sendText(chatId, isGroup
       ? 'Trợ lí nội bộ – nhóm này chưa được cấp quyền. Gửi ID nhóm sau cho quản trị viên: ' + chatId
       : 'Trợ lí nội bộ – tài khoản này chưa được cấp quyền. Gửi ID sau cho quản trị viên: ' + userId);
@@ -76,7 +84,7 @@ async function handle(chatId, userId, text, name, isGroup = false) {
   if (pend && Date.now() - pend.at < 10 * 60 * 1000) {
     if (/^(ok|oke|okay|có|co|đồng ý|dong y|xác nhận|xac nhan|gửi đi|gui di|gửi|yes|y)\.?!?$/i.test(cmd)) {
       pendingSend.delete(chatId);
-      return doSend(chatId, pend);
+      return doSend(chatId, pend, ctx);
     }
     if (/^(hủy|huỷ|huy|không|khong|thôi|thoi|cancel|no)\.?$/i.test(cmd)) { pendingSend.delete(chatId); return sendText(chatId, 'Đã huỷ yêu cầu gửi báo cáo.'); }
   }
@@ -97,12 +105,14 @@ async function handle(chatId, userId, text, name, isGroup = false) {
     return sendForm(chatId, 'Để gửi báo cáo qua email, vui lòng dùng form chuẩn.\n');
 
   // ---- LỚP CHẶN 1 (không gọi AI): câu quá dài, yêu cầu soạn/viết/dịch văn bản, việc ngoài báo cáo ----
+  if (text.length > MAX_Q) { ctx.result = 'Ngoài phạm vi – câu quá dài'; ctx.answer = 'Từ chối: câu quá dài'; } 
   if (text.length > MAX_Q) return sendText(chatId, `Câu hỏi dài quá ${MAX_Q} ký tự. Trợ lí chỉ trả lời câu hỏi ngắn về số liệu báo cáo, không xử lý văn bản dán vào.`);
-  if (isOffTopic(text)) { console.log('OFFTOPIC_BLOCK', JSON.stringify(text)); return sendText(chatId, OFFTOPIC_REPLY); }
+  if (isOffTopic(text)) { console.log('OFFTOPIC_BLOCK', JSON.stringify(text)); ctx.result = 'Ngoài phạm vi – chặn trước'; ctx.answer = OFFTOPIC_REPLY; return sendText(chatId, OFFTOPIC_REPLY); }
 
   await zalo('sendChatAction', { chat_id: chatId, action: 'typing' });
   const force = cmd === '/capnhat' || /mới nhất|vừa cập nhật|cập nhật lại/.test(cmd);
   const question = cmd === '/capnhat' ? 'Tình hình tuần này thế nào?' : text;
+  ctx.question = question;
   const past = (history.get(chatId) || []).slice(-6);
 
   // Đọc báo cáo và bộ tri thức song song
@@ -124,6 +134,7 @@ async function handle(chatId, userId, text, name, isGroup = false) {
   if (plan?.ngoai_pham_vi) {
     // LỚP CHẶN 2: bước tra mục lục xác định ngoài phạm vi → trả câu cố định, KHÔNG gọi bước trả lời
     console.log('OFFTOPIC_ROUTER', JSON.stringify(question), 'tokens', t1);
+    Object.assign(ctx, { result: 'Ngoài phạm vi – AI xác định', answer: OFFTOPIC_REPLY, tokens: t1 });
     return sendText(chatId, OFFTOPIC_REPLY);
   } else if (matched) {
     payload = { tri_thuc: selectKnowledge(kb, plan), so_lieu: buildSelectiveContext(mods, today, weekly, question, plan) };
@@ -140,8 +151,30 @@ async function handle(chatId, userId, text, name, isGroup = false) {
   ]);
   console.log('TOKENS', JSON.stringify({ model: r2.model, tra_muc_luc: t1, tra_loi: r2.tokens, faq: plan?.faq || [], khoi: plan?.khoi || [], phan_he: plan?.phan_he || [], tri_thuc: source }));
   const answer = r2.text || 'Chưa tạo được câu trả lời. Vui lòng hỏi lại.';
+  const firstFaq = matched ? (kb.FAQ || []).find(r => r['Mã FAQ'] === plan.faq[0]) : null;
+  Object.assign(ctx, { result: matched ? 'Khớp FAQ' : 'Không khớp FAQ', faq: matched ? plan.faq.join(', ') : '',
+    faqTitle: firstFaq ? firstFaq['Câu hỏi thường gặp'] : '',
+    modules: (matched ? (plan.phan_he || []) : []).map(i => MODULE_LABEL[i] || i).join(', '),
+    answer, model: r2.model, tokens: t1 + (r2.tokens || 0) });
   history.set(chatId, [...past, { role: 'user', text: question }, { role: 'model', text: answer }].slice(-6));
   for (const part of splitMessage(answer + `\n\n📊 Xem đầy đủ: ${REPORT_LINK}`)) await sendText(chatId, part);
+}
+
+const MODULE_LABEL = ['Môi trường kinh doanh', 'Khách hàng hiện hữu', 'Phễu và KPI', 'Hiệu suất RM', 'Hiệu quả chiến dịch', 'Giao việc'];
+
+// Ghi nhật ký hỏi đáp vào Google Sheet riêng qua Apps Script (BotLog.gs). Chỉ ghi khi lượt đó có kết quả.
+async function writeLog(ctx) {
+  if (!ctx?.result || !SEND_KEY || process.env.BOT_LOG === 'off') return;
+  const row = { ts: ctx.ts, name: ctx.name, userId: ctx.userId, question: ctx.question, channel: ctx.channel, groupId: ctx.groupId,
+    result: ctx.result, faq: ctx.faq || '', faqTitle: ctx.faqTitle || '', modules: ctx.modules || '',
+    answer: String(ctx.answer || ''), model: ctx.model || '', tokens: ctx.tokens || '',
+    seconds: (Date.now() - ctx.t0) / 1000 };
+  try {
+    const res = await fetch(REPORT_API, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ module: 'log', key: SEND_KEY, row }), redirect: 'follow', signal: AbortSignal.timeout(20000) });
+    const j = await res.json().catch(() => ({}));
+    if (!j.ok) console.log('LOG_FAIL', j.error || res.status);
+  } catch (e) { console.log('LOG_FAIL', e.message); }
 }
 
 async function callSend(params, ms) {
@@ -170,12 +203,13 @@ async function makePreview(chatId, form, name) {
 }
 
 // Bước 2: gửi đúng bản nháp đã xem trước
-async function doSend(chatId, pend) {
+async function doSend(chatId, pend, ctx = {}) {
   let r;
   try { r = await callSend({ step: 'send', token: pend.token }, 120000); }
   catch (e) { console.error('SEND_ERROR', e.message); return sendText(chatId, '❌ Chưa xác nhận được việc gửi (lỗi kết nối). Vui lòng kiểm tra hộp thư trước khi gửi lại để tránh gửi trùng.'); }
   console.log('SEND_RESULT', JSON.stringify({ ok: r.ok, to: r.to, error: r.error }));
   if (!r.ok) return sendText(chatId, '❌ Chưa gửi được: ' + (r.error || 'lỗi không rõ'));
+  Object.assign(ctx, { result: 'Gửi email', question: '(Form gửi báo cáo qua email)', answer: `Đã gửi tới ${r.to.length} người nhận` });
   return sendText(chatId, `✅ Đã gửi "Báo cáo biến động" tới ${r.to.join(', ')} – đúng bản vừa xem trước.`);
 }
 
